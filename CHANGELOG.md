@@ -2,6 +2,29 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.6
+
+- The usage windows now follow the Magpie contract: 5 hours, 7 days and the
+  plan are read from the same payload, and one account's numbers can no
+  longer bleed into another session's card.
+- Model parsing survives the catalogue's real shapes. Input modalities come
+  from either `architecture.input_modalities` or a `vision`/`image`
+  capability, image input is added to text instead of replacing it, and tool
+  support is read from `tools`, `tool_call`, `toolcall`, `function_calling`
+  or an explicit boolean instead of assuming every row has it.
+- Only chat models that are active and not `coming_soon` reach the picker.
+  A live model descriptor no longer erases catalogue fields with blank
+  values while merging.
+- Models that also speak Anthropic Messages or the Responses API expose the
+  matching `@ai-sdk/anthropic` / `@ai-sdk/openai` protocols.
+- The v2 entrypoint follows the OpenCode 2.x contract, and the new
+  `openkodo/server` export keeps the v1 plugin importable. The AI SDK
+  credential hook is scoped strictly to the `openkodo` provider id, so it
+  cannot answer for someone else's provider.
+- The public-surface gate is stable across repeated runs, and the plugin
+  still works on Node 18 (no `AbortSignal.any`).
+- Account cards use the current OpenKodo logo and link to the website.
+
 ## 0.3.5
 
 - Show every window as **% used**: 5 hours, 7 days and the plan. No credit
