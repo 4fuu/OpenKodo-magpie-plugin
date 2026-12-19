@@ -10,7 +10,7 @@ const v2 = v2Module.default
 const { setup } = v2Module
 
 const ICON = "https://openkodo.dev/openkodo-logo.svg"
-const BASE = "https://api.openkodo.dev/v1"
+const BASE = "https://api.openkodo.ai/v1"
 const WEBSITE = "https://openkodo.dev"
 
 const readPkg = async () => {

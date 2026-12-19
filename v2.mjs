@@ -30,7 +30,7 @@ import * as v1 from "./index.mjs"
 
 const ID = "openkodo"
 const NAME = "OpenKodo"
-const BASE = "https://api.openkodo.dev/v1"
+const BASE = "https://api.openkodo.ai/v1"
 const WEBSITE = "https://openkodo.dev"
 const PACKAGE = "@ai-sdk/openai-compatible"
 const ICON = "https://openkodo.dev/openkodo-logo.svg"

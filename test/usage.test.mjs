@@ -313,7 +313,7 @@ test("the live model list falls back when the API is down", async () => {
 test("the loader hands the host the base URL and key", async () => {
   const p = await plugin()
   const out = await p.auth.loader(authed)
-  assert.deepEqual(out, { baseURL: "https://api.openkodo.dev/v1", apiKey: KEY })
+  assert.deepEqual(out, { baseURL: "https://api.openkodo.ai/v1", apiKey: KEY })
   assert.deepEqual(await p.auth.loader(async () => ({})), {})
 })
 test("percentage-only payloads still create every window", async () => {
