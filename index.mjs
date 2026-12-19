@@ -6,8 +6,8 @@
 
 const ID = "openkodo"
 const BASE = "https://api.openkodo.ai/v1"
-const ICON = "https://openkodo.dev/openkodo-logo.svg"
-const WEBSITE = "https://openkodo.dev"
+const ICON = "https://openkodo.ai/openkodo-logo.svg"
+const WEBSITE = "https://openkodo.ai"
 const PUBLIC_MODELS = "https://api.openkodo.ai/api/public/models"
 const USAGE = "https://api.openkodo.ai/api/plugin/usage"
 

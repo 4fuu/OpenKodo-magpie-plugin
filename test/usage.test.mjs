@@ -240,7 +240,7 @@ test("sign-in accepts a key OpenKodo validates", async () => {
 
 test("the provider advertises its icon where the host reads it", async () => {
   const p = await plugin()
-  assert.equal(p.auth.icon, "https://openkodo.dev/openkodo-logo.svg")
+  assert.equal(p.auth.icon, "https://openkodo.ai/openkodo-logo.svg")
   assert.equal(p.auth.provider, "openkodo")
 })
 

@@ -1,6 +1,6 @@
 # OpenKodo Magpie Plugin
 
-Provider plugin that puts [OpenKodo](https://openkodo.dev) into Magpie and
+Provider plugin that puts [OpenKodo](https://openkodo.ai) into Magpie and
 OpenCode: your plan, usage windows, and the live model catalog.
 Provider id: `openkodo`.
 
