@@ -2,6 +2,18 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## 0.3.7
+
+- The model picker now verifies catalogue entries against `/v1/models/{id}`
+  with the signed-in account's key and drops models the API answers 404 for.
+  Checks are cached for five minutes per credential and run with bounded
+  concurrency; a failing check leaves the model in the list.
+- Cancelling a model listing now propagates the abort signal instead of
+  returning an unverified model list.
+- Package metadata, provider endpoints, docs and the public-surface allowlist
+  now use `openkodo.ai` / `api.openkodo.ai` instead of the legacy
+  `openkodo.dev` domain.
+
 ## 0.3.6
 
 - The usage windows now follow the Magpie contract: 5 hours, 7 days and the
