@@ -78,8 +78,11 @@ test("1.x models uses account descriptors and retains public prices and limits",
   assert.deepEqual(models[MODEL].cost, { input: 0.66, output: 1.98, cache: { read: 0.022, write: 0.0275 } })
   assert.equal(calls.find(call => call.url === PRIVATE).init.headers.Authorization, `Bearer ${KEY}`)
   assert.equal(calls.find(call => call.url === PUBLIC).init.headers.Authorization, undefined)
+  const checks = calls.filter(call => call.url.startsWith(`${BASE}/models/`))
+  assert.ok(checks.length > 0)
+  assert.ok(checks.every(call => call.init.headers.Authorization === `Bearer ${KEY}`))
   assert.ok(calls.filter(call => call.url === PRIVATE || call.url === PUBLIC).every(call => call.init.signal === signal))
-  assert.ok(calls.filter(call => call.url.startsWith(`${BASE}/models/`)).every(call => call.init.signal))
+  assert.ok(checks.every(call => call.init.signal))
 })
 
 test("2.x setup passes its stored credential to the model hook", async (t) => {
@@ -124,6 +127,7 @@ test("signed-out listing maps public reasoning tags without inventing efforts", 
     calls.filter(call => call.url !== PUBLIC && !call.url.startsWith(`${BASE}/models/`)),
     [],
   )
+  assert.ok(calls.every(call => call.init.headers.Authorization === undefined))
 })
 
 test("authenticated metadata survives a public catalog failure", async (t) => {
@@ -214,6 +218,65 @@ test("a failing model existence check leaves the model in the list", async (t) =
   const plugin = await OpenKodoAuthPlugin()
   const models = await plugin.provider.models({})
   assert.deepEqual(Object.keys(models), ["alive-model"])
+})
+
+test("model existence checks are cached per credential with bounded concurrency", async (t) => {
+  const models = Array.from({ length: 18 }, (_, i) => ({ code: `model-${i}`, kind: "chat" }))
+  const checks = []
+  let active = 0
+  let peak = 0
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  globalThis.fetch = async (url, init) => {
+    const href = String(url)
+    if (href.startsWith(`${BASE}/models/`)) {
+      active++
+      peak = Math.max(peak, active)
+      checks.push({ url: href, auth: init.headers.Authorization })
+      await new Promise(resolve => setTimeout(resolve, 5))
+      active--
+      return { ok: true, status: 200, json: async () => ({}) }
+    }
+    const body = href === PUBLIC ? { models } : href === PRIVATE ? { data: models } : null
+    if (!body) throw new Error(`unexpected URL ${href}`)
+    return { ok: true, status: 200, json: async () => structuredClone(body) }
+  }
+  const plugin = await OpenKodoAuthPlugin()
+  const first = await plugin.provider.models({}, { auth: { key: "ok_live_first" } })
+  assert.equal(Object.keys(first).length, models.length)
+  assert.ok(peak <= 6, `expected at most 6 concurrent checks, saw ${peak}`)
+  assert.equal(checks.length, models.length)
+  assert.ok(checks.every(check => check.auth === "Bearer ok_live_first"))
+
+  await plugin.provider.models({}, { auth: { key: "ok_live_first" } })
+  assert.equal(checks.length, models.length, "second listing should use the cache")
+
+  await plugin.provider.models({}, { auth: { key: "ok_live_second" } })
+  assert.equal(checks.length, models.length * 2, "another credential needs its own checks")
+  assert.ok(checks.slice(models.length).every(check => check.auth === "Bearer ok_live_second"))
+})
+
+test("a cancelled listing aborts instead of returning unverified models", async (t) => {
+  const catalog = { models: [{ code: "one", kind: "chat" }, { code: "two", kind: "chat" }] }
+  const controller = new AbortController()
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  globalThis.fetch = async (url, init) => {
+    const href = String(url)
+    if (href.startsWith(`${BASE}/models/`)) {
+      return await new Promise((_, reject) => {
+        if (init.signal.aborted) return reject(init.signal.reason)
+        init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })
+        controller.abort()
+      })
+    }
+    return { ok: true, status: 200, json: async () => structuredClone(catalog) }
+  }
+  const plugin = await OpenKodoAuthPlugin()
+  await assert.rejects(
+    plugin.provider.models({}, { auth: { key: KEY }, signal: controller.signal }),
+    (error) => error?.name === "AbortError",
+  )
 })
 
 test("cache write price prefers the off-peak value and falls back to the standard value", async (t) => {

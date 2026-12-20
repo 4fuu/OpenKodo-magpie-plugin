@@ -185,27 +185,62 @@ async function fetchModelList(url, headers, signal) {
   return models.filter(m => typeof (m?.code || m?.id) === "string" && (m.code || m.id).trim())
 }
 
+const MODEL_CHECK_TTL = 5 * 60_000
+const MODEL_CHECK_TIMEOUT = 10_000
+const MODEL_CHECK_WORKERS = 6
+
+const abortReason = (signal) =>
+  signal?.reason ?? Object.assign(new Error("The operation was aborted"), { name: "AbortError" })
+
+async function mapLimit(items, limit, run) {
+  const out = new Array(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++
+      out[index] = await run(items[index], index)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
 // The catalog can list models the API answers 404 for. Keep only models the
 // per-model endpoint knows; leave a model in when the check itself fails so
-// an outage of this endpoint never empties the picker.
-async function modelExists(id, signal) {
-  const timeout = AbortSignal.timeout(10_000)
+// an outage of this endpoint never empties the picker. Checks are scoped to
+// the credential and cached briefly, and run with bounded concurrency.
+async function modelExists(id, key, signal, cache) {
+  if (signal?.aborted) throw abortReason(signal)
+  const cacheKey = `${key ?? ""}\0${id}`
+  const now = Date.now()
+  const hit = cache.get(cacheKey)
+  if (hit && hit.expiresAt > now) return hit.exists
+  const timeout = AbortSignal.timeout(MODEL_CHECK_TIMEOUT)
   const combined = signal
     ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
     : timeout
   try {
+    const headers = { Accept: "application/json" }
+    if (key) headers.Authorization = `Bearer ${key}`
     const res = await fetch(`${BASE}/models/${encodeURIComponent(id)}`, {
-      headers: { Accept: "application/json" },
+      headers,
       signal: combined,
     })
     if (res.body && typeof res.body.cancel === "function") await res.body.cancel().catch(() => {})
-    return res.status !== 404
-  } catch {
+    const exists = res.status !== 404
+    if (cache.size > 256) {
+      for (const [entry, value] of cache) if (value.expiresAt <= now) cache.delete(entry)
+    }
+    cache.set(cacheKey, { exists, expiresAt: Date.now() + MODEL_CHECK_TTL })
+    return exists
+  } catch (e) {
+    if (signal?.aborted) throw e
+    if (combined?.aborted && !timeout.aborted) throw e
     return true
   }
 }
 
-async function fetchModels(key, signal) {
+async function fetchModels(key, signal, cache = new Map()) {
   // The account list supplies efforts and available IDs. The public catalog
   // supplies prices and limits even when /v1/models only gives descriptors.
   const [accountResult, publicResult] = await Promise.allSettled([
@@ -256,7 +291,10 @@ async function fetchModels(key, signal) {
 
   const ids = Object.keys(out)
   if (ids.length) {
-    const checks = await Promise.all(ids.map(async (id) => [id, await modelExists(id, signal)]))
+    const checks = await mapLimit(ids, MODEL_CHECK_WORKERS, async (id) => [
+      id,
+      await modelExists(id, key, signal, cache),
+    ])
     const alive = {}
     for (const [id, ok] of checks) if (ok) alive[id] = out[id]
     if (Object.keys(alive).length) return alive
@@ -265,6 +303,7 @@ async function fetchModels(key, signal) {
 }
 
 export const OpenKodoAuthPlugin = async () => {
+  const modelCache = new Map()
   return {
   config: async (cfg) => {
     cfg.provider ??= {}
@@ -283,8 +322,9 @@ export const OpenKodoAuthPlugin = async () => {
       try {
         // Strictly the credential handed to this call: a shared closure key
         // would let one account's listing ride on another account's sign-in.
-        return await fetchModels(keyOf(auth), signal)
-      } catch {
+        return await fetchModels(keyOf(auth), signal, modelCache)
+      } catch (e) {
+        if (signal?.aborted) throw e
         if (provider?.models && Object.keys(provider.models).length) return provider.models
         const fallback = fallbackModels()
         fallback[Symbol.for("magpie.fellBack")] = true
