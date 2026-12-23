@@ -7,76 +7,157 @@ import * as v2Module from "../v2.mjs"
 
 const v1Plugin = v1Module.default
 const v2 = v2Module.default
-const { setup } = v2Module
+const { authOfValue, credentialOf, setup, wrapFetch } = v2Module
 
 const ICON = "https://openkodo.ai/openkodo-logo.svg"
 const BASE = "https://api.openkodo.ai/v1"
 const WEBSITE = "https://openkodo.ai"
+const PLACEHOLDER = "opencode2-v1-key"
 
 const readPkg = async () => {
   const { readFile } = await import("node:fs/promises")
   return JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"))
 }
 
-const stubLiveCatalog = (t) => {
-  const original = globalThis.fetch
-  t.after(() => { globalThis.fetch = original })
-  globalThis.fetch = async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      models: [
-        {
-          code: "deepseek-v4.1-flash",
-          name: "DeepSeek V4.1 Flash",
-          context_window: 1000000,
-          max_output: 65536,
-        },
-      ],
-    }),
-  })
+const waitFor = async (condition, message = "condition not met", timeout = 1000) => {
+  const start = Date.now()
+  while (!condition()) {
+    if (Date.now() - start > timeout) throw new Error(message)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
 }
 
-// A fake OpenCode 2.x host: real integration/provider/aisdk surfaces, and
-// throwing sentinels on every 1.x-only surface v2 must never touch.
-const fake2xHost = (storedKey, captured) => ({
-  integration: {
-    connection: {
-      active: async (id) => { captured.activeID = id; return storedKey ? { type: "credential", id: "conn-1", label: "key" } : undefined },
-      resolve: async () => ({ type: "key", key: storedKey ?? "" }),
-    },
-    transform: async (callback) => {
-      callback({
-        method: {
-          update: (input) => { captured.method = input },
-          list: () => [],
-          remove: () => {},
-        },
-        list: () => [],
-        get: () => undefined,
-        update: () => {},
-        remove: () => {},
-      })
+const stubFetch = (t, liveModels, usage = { plan: "Go", email: "go@example.com" }) => {
+  const fetched = []
+  const original = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = original
+  })
+  globalThis.fetch = async (url, init) => {
+    const href = String(url)
+    fetched.push({ url: href, init })
+    if (href.includes("/api/plugin/usage")) {
+      return { ok: true, status: 200, json: async () => structuredClone(usage) }
+    }
+    return { ok: true, status: 200, json: async () => structuredClone(liveModels) }
+  }
+  return fetched
+}
+
+const stubLiveCatalog = (t) =>
+  stubFetch(t, {
+    models: [
+      {
+        code: "deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash",
+        context_window: 1_000_000,
+        max_output: 65_536,
+      },
+    ],
+  })
+
+const providerEditor = (captured) => ({
+  add: (input) => {
+    captured.added = input
+  },
+  update: (id, fn) => {
+    const existing = { id, ...(captured.added?.info ?? {}), models: captured.added?.models }
+    fn(existing)
+    captured.updated = existing
+  },
+  get: () => (captured.added ? { provider: captured.added.info, models: captured.added.models } : undefined),
+  models: {
+    set: (id, models) => {
+      captured.modelsSet = models
     },
   },
-  provider: {
-    transform: async (callback) => {
-      const store = captured.store
-      callback({
-        add: (input) => { captured.added = input; store.set(input.info.id, { provider: input.info, models: input.models }) },
-        update: (id, fn) => { const rec = store.get(id); if (rec) fn(rec.provider) },
-        get: (id) => store.get(id),
-        list: () => [...store.values()],
-        remove: (id) => store.delete(id),
-        models: { set: (pid, models) => { const rec = store.get(pid); if (rec) rec.models = models }, update: () => {}, remove: () => {} },
-      })
-    },
-  },
-  aisdk: {
-    sdk: async (callback) => { captured.sdkCallback = callback },
-  },
-  auth: undefined,
 })
+
+// A fake OpenCode 2.x host with the surfaces the community plugins' shared
+// adapter uses: integration connection + transform, provider transform/reload,
+// aisdk.hook, model.reload and credential events.
+const fake2xHost = (initialKey, captured, options = {}) => {
+  let key = initialKey
+  let providerCallback = null
+  let waiter = null
+  const queue = []
+  const host = {
+    integration: {
+      connection: {
+        active: async (id) => {
+          captured.activeID = id
+          return key ? { type: "credential", id: "conn-1", label: "key" } : undefined
+        },
+        resolve: async () => (key ? { type: "key", key } : { type: "key", key: "" }),
+      },
+      transform: async (callback) => {
+        captured.integration ??= { id: "openkodo", name: "openkodo" }
+        callback({
+          update: (id, fn) => {
+            captured.integration = captured.integration ?? { id, name: "openkodo" }
+            fn?.(captured.integration)
+          },
+          method: {
+            update: (input) => {
+              captured.method = input
+            },
+          },
+        })
+      },
+    },
+    provider: {
+      transform: async (callback) => {
+        providerCallback = callback
+        callback(providerEditor(captured))
+      },
+      reload: async () => {
+        captured.reloads = (captured.reloads ?? 0) + 1
+        if (providerCallback) providerCallback(providerEditor(captured))
+      },
+    },
+    model: {
+      reload: async () => {
+        captured.modelReloads = (captured.modelReloads ?? 0) + 1
+      },
+    },
+    aisdk: {
+      hook: async (name, callback, hookOptions) => {
+        captured.hookName = name
+        captured.hookOptions = hookOptions
+        captured.sdkCallback = callback
+      },
+    },
+    event: {
+      subscribe: (subscribeOptions) => {
+        captured.eventTypes = subscribeOptions?.types
+        return {
+          async *[Symbol.asyncIterator]() {
+            for (;;) {
+              if (!queue.length) await new Promise((resolve) => (waiter = resolve))
+              while (queue.length) yield queue.shift()
+            }
+          },
+        }
+      },
+    },
+  }
+  if (options.legacySdk) {
+    host.aisdk = {
+      sdk: async (callback) => {
+        captured.sdkCallback = callback
+      },
+    }
+  }
+  captured.setKey = (value) => {
+    key = value
+  }
+  captured.emit = (event) => {
+    queue.push(event)
+    waiter?.()
+    waiter = null
+  }
+  return host
+}
 
 test("1.x entry exports the plugin factory", () => {
   assert.equal(typeof v1Module.OpenKodoAuthPlugin, "function")
@@ -100,7 +181,7 @@ test("package.json exports the 1.x server entry and keeps magpie identity", asyn
   assert.equal(pkg.magpie.icon, ICON)
 })
 
-test("icon and website metadata agree across package, 1.x and 2.x", async (t) => {
+test("icon and website metadata agree across package, 1.x and 2.x", async () => {
   const plugin = await core.OpenKodoAuthPlugin()
   assert.equal(plugin.auth.icon, ICON)
   assert.equal(plugin.auth.website, WEBSITE)
@@ -112,86 +193,155 @@ test("icon and website metadata agree across package, 1.x and 2.x", async (t) =>
   assert.equal(pkg.magpie.icon, plugin.auth.icon)
 })
 
-test("2.x setup publishes through provider.transform and integration, never the 1.x surfaces", async (t) => {
+test("2.x setup publishes a provider and registers the sign-in method", async (t) => {
   stubLiveCatalog(t)
-  const captured = { store: new Map() }
-  await setup(fake2xHost("ok_live_test", captured))
+  const captured = {}
+  const host = fake2xHost("ok_live_test", captured)
+  const stop = await setup(host)
+  assert.equal(typeof stop, "function")
+  await waitFor(() => captured.added?.models?.[0]?.id === "deepseek-v4.1-flash", "live models were not published")
   assert.equal(captured.activeID, "openkodo")
   const added = captured.added
-  assert.ok(added, "provider.transform editor.add was not called")
   assert.equal(added.info.id, "openkodo")
+  assert.equal(added.info.integrationID, "openkodo")
   assert.equal(added.info.name, "OpenKodo")
-  assert.equal(added.info.icon, ICON)
-  assert.equal(added.info.website, WEBSITE)
-  assert.equal(added.info.api.type, "aisdk")
-  assert.equal(added.info.api.package, "@ai-sdk/openai-compatible")
-  assert.equal(added.info.api.url, BASE)
+  assert.equal(added.info.activation, "auto")
+  assert.equal(added.info.package, "aisdk:@ai-sdk/openai-compatible@2.0.41")
+  assert.equal(added.info["settings"].baseURL, BASE)
   assert.ok(Array.isArray(added.models))
-  assert.ok(added.models.length >= 1)
-  assert.equal(added.models[0].id, "deepseek-v4.1-flash")
   assert.equal(added.models[0].providerID, "openkodo")
+  assert.equal(added.models[0].modelID, "deepseek-v4.1-flash")
+  assert.equal(captured.integration.name, "OpenKodo")
   assert.equal(captured.method.integrationID, "openkodo")
-  assert.equal(captured.method.method.type, "key")
+  assert.equal(captured.method.method.type, "oauth")
   assert.equal(captured.method.method.label, "OpenKodo API key")
-  assert.equal(typeof captured.method.authorize, "function")
-  assert.equal(typeof captured.sdkCallback, "function")
-  const event = { package: "@ai-sdk/openai-compatible", model: { providerID: "openkodo" }, options: {} }
-  await captured.sdkCallback(event)
-  assert.equal(event.options.baseURL, BASE)
-  assert.equal(event.options.apiKey, "ok_live_test")
+  assert.equal(captured.method.method.form[0].key, "apiKey")
+  assert.equal(captured.hookName, "sdk")
+  assert.deepEqual(captured.hookOptions, { providerID: "openkodo" })
+  assert.deepEqual(captured.eventTypes, ["credential.switched", "credential.updated"])
+  stop()
 })
 
-test("2.x setup does not merge the offline FALLBACK over live models", async (t) => {
-  stubLiveCatalog(t)
-  const captured = { store: new Map() }
+test("2.x sign-in turns a validated key into a credential and back", async (t) => {
+  const fetched = stubLiveCatalog(t)
+  const captured = {}
   await setup(fake2xHost("ok_live_test", captured))
+  const login = await captured.method.authorize({ apiKey: "ok_live_test" })
+  assert.equal(login.mode, "auto")
+  const credential = await login.callback
+  assert.equal(credential.type, "oauth")
+  assert.equal(credential.methodID, "v1-0")
+  assert.equal(credential.access, "ok_live_test")
+  assert.deepEqual(authOfValue(credential), {
+    type: "api",
+    key: "ok_live_test",
+    metadata: { plan: "Go", email: "go@example.com" },
+  })
+  assert.ok(fetched.some((call) => call.url.includes("/api/plugin/usage")))
+  assert.equal(fetched.find((call) => call.url.includes("/api/plugin/usage")).init.headers.Authorization, "Bearer ok_live_test")
+  assert.throws(() => credentialOf("v1-0", { type: "failed", error: "nope" }), /nope/)
+})
+
+test("2.x requests carry the current credential and never a removed one", async (t) => {
+  stubLiveCatalog(t)
+  const fetched = []
+  const original = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = original
+  })
+  globalThis.fetch = async (url, init) => {
+    fetched.push({ url: String(url), init })
+    return { ok: true, status: 200, json: async () => ({ models: [] }) }
+  }
+  const captured = {}
+  await setup(fake2xHost("ok_live_test", captured))
+  const event = { model: { providerID: "openkodo" }, options: {} }
+  await captured.sdkCallback(event)
+  assert.equal(event.options.baseURL, BASE)
+  assert.equal(event.options.apiKey, PLACEHOLDER)
+  assert.equal(typeof event.options.fetch, "function")
+  await event.options.fetch(`${BASE}/chat/completions`, { headers: { authorization: `Bearer ${PLACEHOLDER}` } })
+  assert.equal(fetched.at(-1).init.headers.get("authorization"), "Bearer ok_live_test")
+
+  captured.setKey("")
+  captured.emit({ type: "credential.updated" })
+  await waitFor(() => captured.reloads > 0, "credential removal did not refresh the provider")
+  await event.options.fetch(`${BASE}/chat/completions`, { headers: { authorization: `Bearer ${PLACEHOLDER}` } })
+  assert.equal(fetched.at(-1).init.headers.get("authorization"), null)
+})
+
+test("2.x requests ignore other providers", async (t) => {
+  stubLiveCatalog(t)
+  const captured = {}
+  await setup(fake2xHost("ok_live_test", captured))
+  const foreign = { model: { providerID: "anthropic" }, options: {} }
+  await captured.sdkCallback(foreign)
+  assert.deepEqual(foreign.options, {})
+})
+
+test("2.x setup falls back to the older aisdk.sdk surface", async (t) => {
+  stubLiveCatalog(t)
+  const captured = {}
+  await setup(fake2xHost("ok_live_test", captured, { legacySdk: true }))
+  const event = { model: { providerID: "openkodo" }, options: {} }
+  await captured.sdkCallback(event)
+  assert.equal(event.options.apiKey, PLACEHOLDER)
+  assert.equal(typeof event.options.fetch, "function")
+})
+
+test("2.x setup does not mix the offline FALLBACK into the live catalog", async (t) => {
+  stubLiveCatalog(t)
+  const captured = {}
+  await setup(fake2xHost("ok_live_test", captured))
+  await waitFor(() => captured.added?.models?.[0]?.id === "deepseek-v4.1-flash")
   const ids = captured.added.models.map((m) => m.id)
   assert.deepEqual(ids, ["deepseek-v4.1-flash"])
   assert.ok(!ids.includes("glm-5.3"), "offline FALLBACK model leaked into the live catalog")
-  assert.ok(!ids.includes("deepseek-v4.1-flash-1017"), "offline FALLBACK model leaked into the live catalog")
 })
 
-test("2.x setup honours the aisdk hook only for this provider", async (t) => {
-  stubLiveCatalog(t)
-  const captured = { store: new Map() }
-  await setup(fake2xHost("ok_live_test", captured))
-  const foreign = { package: "@ai-sdk/anthropic", model: { providerID: "anthropic" }, options: {} }
-  await captured.sdkCallback(foreign)
-  assert.deepEqual(foreign.options, {})
-  const otherOpenAICompat = {
-    package: "@ai-sdk/openai-compatible",
-    model: { providerID: "deepseek" },
-    options: { baseURL: "https://api.deepseek.com/v1", apiKey: "sk-other" },
-  }
-  await captured.sdkCallback(otherOpenAICompat)
-  assert.deepEqual(otherOpenAICompat.options, { baseURL: "https://api.deepseek.com/v1", apiKey: "sk-other" })
-})
-
-test("legacy minimal host still publishes without mixing FALLBACK over live models", async (t) => {
-  stubLiveCatalog(t)
-  let published
-  let method
-  await setup({
-    provider: { set: async (p) => (published = p) },
-    auth: {
-      method: async (m) => (method = m),
-      get: async () => ({ key: "ok_live_test" }),
-      provider: () => {},
-    },
+test("2.x setup publishes the bundled catalog before the live read completes", async (t) => {
+  const original = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = original
   })
-  assert.equal(published.id, "openkodo")
-  assert.equal(published.icon, ICON)
-  assert.equal(published.website, WEBSITE)
-  assert.equal(published.api, BASE)
-  assert.ok(published.models["deepseek-v4.1-flash"])
-  assert.equal(published.models["glm-5.3"], undefined, "offline FALLBACK model leaked on the legacy path")
-  assert.equal(method.provider, "openkodo")
-  assert.equal(method.type, "api")
+  globalThis.fetch = () => new Promise(() => {})
+  const captured = {}
+  await setup(fake2xHost("ok_live_test", captured))
+  assert.ok(captured.added.models.length > 0, "host startup waited for the live catalog")
+  assert.ok(captured.added.models.some((m) => m.id === "glm-5.3"))
 })
 
-// magpie titles a plugin row from package.json magpie.name, not from the
-// npm name (which must be lowercase). Without this field the Plugins list
-// reads "openkodo".
+test("2.x credential switch refreshes the account's models", async (t) => {
+  const live = {
+    models: [{ code: "first-model", name: "First", context_window: 100_000, max_output: 10_000 }],
+  }
+  stubFetch(t, live)
+  const captured = {}
+  await setup(fake2xHost("ok_live_first", captured))
+  await waitFor(() => captured.added?.models?.[0]?.id === "first-model")
+  captured.setKey("ok_live_second")
+  captured.emit({ type: "credential.switched", data: { integrationID: "openkodo" } })
+  await waitFor(() => captured.modelReloads > 1, "credential switch did not reload models")
+  assert.ok(captured.reloads >= 2)
+})
+
+test("wrapFetch replaces the placeholder and leaves foreign headers alone", async () => {
+  const seen = []
+  const wrapped = wrapFetch(
+    async (url, init) => {
+      seen.push({ url, headers: init.headers })
+      return { ok: true }
+    },
+    BASE,
+    async () => ({ baseURL: BASE, key: "secret" }),
+  )
+  await wrapped(`${BASE}/chat/completions`, {
+    headers: { authorization: "Bearer opencode2-v1-key", "x-other": "1" },
+  })
+  assert.equal(seen[0].headers.get("authorization"), "Bearer secret")
+  assert.equal(seen[0].headers.get("x-other"), "1")
+})
+
 test("package.json names the plugin OpenKodo for magpie", async () => {
   const pkg = await readPkg()
   assert.equal(pkg.name, "openkodo")

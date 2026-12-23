@@ -6,6 +6,7 @@
 
 const ID = "openkodo"
 const BASE = "https://api.openkodo.ai/v1"
+const PACKAGE = "@ai-sdk/openai-compatible"
 const ICON = "https://openkodo.ai/openkodo-logo.svg"
 const WEBSITE = "https://openkodo.ai"
 const PUBLIC_MODELS = "https://api.openkodo.ai/api/public/models"
@@ -93,28 +94,41 @@ const isUsableModel = (m) => {
 
 // Descriptor fields win over the public catalog, except null/undefined/blank
 // values, which must never erase a valid catalog value.
+const isPlainObject = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value))
+
 const mergeModel = (catalogModel, descriptor) => {
   const out = { ...(catalogModel ?? {}) }
   for (const [key, value] of Object.entries(descriptor ?? {})) {
     if (value === null || value === undefined) continue
     if (typeof value === "string" && !value.trim()) continue
+    if (key === "capabilities" && isPlainObject(out[key]) && isPlainObject(value)) {
+      out[key] = { ...out[key], ...value }
+      continue
+    }
     out[key] = value
   }
   return out
 }
 
-const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, reasoning, toolCall, also }) => {
+const modelRecord = (id, { name, context, output, input, outputPrice, cache, cacheWrite, efforts, inputModalities, reasoning, toolCall, also, releaseDate }) => {
   const levels = efforts ?? []
   const thinks = reasoning ?? levels.length > 0
   const ctx = context || 1_000_000
+  const out = output || 131_072
   const modalities = inputModalities.length ? inputModalities : ["text"]
   const attachment = modalities.includes("image")
   const toolcall = toolCall ?? true
   return {
+    id,
+    providerID: ID,
     name,
+    api: { id, url: BASE, npm: PACKAGE },
+    status: "active",
+    headers: {},
+    options: {},
     context: ctx,
-    output: output || 131_072,
-    limit: { context: ctx, input: ctx, output: output || 131_072 },
+    output: out,
+    limit: { context: ctx, input: ctx, output: out },
     cost: {
       input,
       output: outputPrice,
@@ -136,6 +150,7 @@ const modelRecord = ({ name, context, output, input, outputPrice, cache, cacheWr
     // into capabilities.reasoning. Both hosts then see the same levels.
     ...(levels.length ? { variants: variantsOf(levels) } : {}),
     ...(also?.length ? { also } : {}),
+    ...(releaseDate ? { release_date: String(releaseDate) } : {}),
   }
 }
 
@@ -143,7 +158,7 @@ const fallbackModels = () =>
   Object.fromEntries(
     Object.entries(FALLBACK).map(([id, m]) => [
       id,
-      modelRecord({
+      modelRecord(id, {
         name: m.name,
         context: m.context,
         output: m.output,
@@ -158,11 +173,34 @@ const fallbackModels = () =>
 
 const keyOf = (auth) => String(auth?.key ?? auth?.access ?? "").trim()
 
+const USAGE_TIMEOUT = 15_000
+const MODEL_LIST_TIMEOUT = 10_000
+
+// AbortSignal.any is missing on Node 18, where combining manually keeps both
+// the caller's signal and the timeout active.
+const withTimeout = (signal, ms) => {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeout])
+  const controller = new AbortController()
+  if (signal.aborted) controller.abort(signal.reason)
+  else if (timeout.aborted) controller.abort(timeout.reason)
+  else {
+    const onCaller = () => controller.abort(signal.reason)
+    const onTimeout = () => controller.abort(timeout.reason)
+    const cleanup = () => {
+      signal.removeEventListener("abort", onCaller)
+      timeout.removeEventListener("abort", onTimeout)
+    }
+    signal.addEventListener("abort", onCaller, { once: true })
+    timeout.addEventListener("abort", onTimeout, { once: true })
+    controller.signal.addEventListener("abort", cleanup, { once: true })
+  }
+  return controller.signal
+}
+
 async function fetchUsage(key, signal) {
-  const timeout = AbortSignal.timeout(15_000)
-  const combined = signal
-    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
-    : timeout
+  const combined = withTimeout(signal, USAGE_TIMEOUT)
   const res = await fetch(USAGE, {
     headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
     signal: combined,
@@ -177,7 +215,7 @@ async function fetchUsage(key, signal) {
 }
 
 async function fetchModelList(url, headers, signal) {
-  const res = await fetch(url, { headers, signal })
+  const res = await fetch(url, { headers, signal: withTimeout(signal, MODEL_LIST_TIMEOUT) })
   if (!res.ok) throw new Error(`OpenKodo model list failed (${res.status})`)
   const body = await res.json()
   const models = body?.data ?? body?.models
@@ -215,10 +253,7 @@ async function modelExists(id, key, signal, cache) {
   const now = Date.now()
   const hit = cache.get(cacheKey)
   if (hit && hit.expiresAt > now) return hit.exists
-  const timeout = AbortSignal.timeout(MODEL_CHECK_TIMEOUT)
-  const combined = signal
-    ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : signal)
-    : timeout
+  const combined = withTimeout(signal, MODEL_CHECK_TIMEOUT)
   try {
     const headers = { Accept: "application/json" }
     if (key) headers.Authorization = `Bearer ${key}`
@@ -230,12 +265,12 @@ async function modelExists(id, key, signal, cache) {
     const exists = res.status !== 404
     if (cache.size > 256) {
       for (const [entry, value] of cache) if (value.expiresAt <= now) cache.delete(entry)
+      while (cache.size > 256) cache.delete(cache.keys().next().value)
     }
     cache.set(cacheKey, { exists, expiresAt: Date.now() + MODEL_CHECK_TTL })
     return exists
   } catch (e) {
     if (signal?.aborted) throw e
-    if (combined?.aborted && !timeout.aborted) throw e
     return true
   }
 }
@@ -268,24 +303,36 @@ async function fetchModels(key, signal, cache = new Map()) {
     const context = m.context_length ?? m.limit?.context ?? m.context_window ?? 1_000_000
     const output = m.max_completion_tokens ?? m.max_output_tokens ?? m.limit?.output ?? m.max_output ?? 131_072
     const inputModalities = modalitiesOf(m)
-    const cacheWriteMicros = m.offpeak_cache_write_price_micros_per_mtok ?? m.cache_write_price_micros_per_mtok
-    out[id] = modelRecord({
+    const usd = (preferred, standard) => {
+      const micros = Number(preferred || standard || 0)
+      return Number.isFinite(micros) ? micros / 1_000_000 : 0
+    }
+    const cacheWriteOf = (preferred, standard) => {
+      const raw = preferred ?? standard
+      if (raw === undefined || raw === null || raw === "") return undefined
+      const micros = Number(raw)
+      return Number.isFinite(micros) ? micros / 1_000_000 : undefined
+    }
+    const cacheWrite = cacheWriteOf(
+      m.offpeak_cache_write_price_micros_per_mtok,
+      m.cache_write_price_micros_per_mtok,
+    )
+    out[id] = modelRecord(id, {
       name: m.name || id,
       context,
       output,
       // Show the standard (off-peak) list rate for most of the day, not the
       // peak rate.
-      input: Number(m.offpeak_input_price_micros_per_mtok || m.input_price_micros_per_mtok || 0) / 1_000_000,
-      outputPrice: Number(m.offpeak_output_price_micros_per_mtok || m.output_price_micros_per_mtok || 0) / 1_000_000,
-      cache: Number(m.offpeak_cached_input_price_micros_per_mtok || m.cached_input_price_micros_per_mtok || 0) / 1_000_000,
-      ...(cacheWriteMicros === undefined || cacheWriteMicros === null || cacheWriteMicros === ""
-        ? {}
-        : { cacheWrite: Number(cacheWriteMicros) / 1_000_000 }),
+      input: usd(m.offpeak_input_price_micros_per_mtok, m.input_price_micros_per_mtok),
+      outputPrice: usd(m.offpeak_output_price_micros_per_mtok, m.output_price_micros_per_mtok),
+      cache: usd(m.offpeak_cached_input_price_micros_per_mtok, m.cached_input_price_micros_per_mtok),
+      ...(cacheWrite === undefined ? {} : { cacheWrite }),
       efforts,
       inputModalities,
       reasoning,
       toolCall: toolCallOf(m),
       also: protocolsOf(m),
+      releaseDate: m.release_date ?? m.released,
     })
   }
 
@@ -311,7 +358,7 @@ export const OpenKodoAuthPlugin = async () => {
     p.name ??= "OpenKodo"
     p.icon ??= ICON
     p.website ??= WEBSITE
-    p.npm ??= "@ai-sdk/openai-compatible"
+    p.npm ??= PACKAGE
     p.api ??= BASE
     p.models = { ...fallbackModels(), ...(p.models ?? {}) }
   },
@@ -328,6 +375,7 @@ export const OpenKodoAuthPlugin = async () => {
         if (provider?.models && Object.keys(provider.models).length) return provider.models
         const fallback = fallbackModels()
         fallback[Symbol.for("magpie.fellBack")] = true
+        fallback[Symbol.for("magpie.fellBackWhy")] = "OpenKodo's model catalog couldn't be reached; showing the bundled model list."
         return fallback
       }
     },
@@ -344,7 +392,6 @@ export const OpenKodoAuthPlugin = async () => {
       {
         type: "api",
         label: "OpenKodo API key",
-        keyless: true,
         prompts: [
           {
             type: "password",

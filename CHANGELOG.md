@@ -2,6 +2,25 @@
 
 All notable changes to this package. Versioned independently of OpenKodo.
 
+## Unreleased
+
+- Bound every request the plugin makes: model catalog reads now carry a
+  timeout, and Node 18 keeps both the caller's abort signal and the timeout
+  when `AbortSignal.any` is unavailable.
+- Stop reusing a setup-time key on OpenCode 2.x after the credential is
+  removed: requests resolve the active credential per call, as the community
+  2.x adapter does. Setup also publishes the bundled catalog first and reads
+  the account's live list in the background, refreshes after sign-in,
+  sign-out or account switches, and returns a cleanup function.
+- Align the OpenCode 2.x adapter with the shared community conventions:
+  `aisdk.hook("sdk", ..., { providerID })` with the `aisdk.sdk` fallback,
+  OAuth credential records for the API-key sign-in method, `aisdk:` package
+  names, and 2.x model/provider information shapes.
+- Keep the model check cache bounded, fall back to zero for non-numeric
+  catalog prices, merge object `capabilities` from the account descriptor
+  over the public catalog instead of replacing the catalog's fields, and
+  mark bundled fallback models with `magpie.fellBackWhy`.
+
 ## 0.3.7
 
 - The model picker now verifies catalogue entries against `/v1/models/{id}`

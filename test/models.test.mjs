@@ -81,18 +81,50 @@ test("1.x models uses account descriptors and retains public prices and limits",
   const checks = calls.filter(call => call.url.startsWith(`${BASE}/models/`))
   assert.ok(checks.length > 0)
   assert.ok(checks.every(call => call.init.headers.Authorization === `Bearer ${KEY}`))
-  assert.ok(calls.filter(call => call.url === PRIVATE || call.url === PUBLIC).every(call => call.init.signal === signal))
+  assert.ok(calls.filter(call => call.url === PRIVATE || call.url === PUBLIC).every(call => call.init.signal && call.init.signal !== signal))
   assert.ok(checks.every(call => call.init.signal))
 })
 
 test("2.x setup passes its stored credential to the model hook", async (t) => {
   const calls = stubCatalogs(t)
   let published
+  let reloads = 0
+  let providerCallback
+  const editor = { add: (input) => { published = input } }
   await setup({
-    provider: { set: async (provider) => { published = provider } },
-    auth: { get: async () => ({ key: KEY }), method: async () => {}, provider: () => {} },
+    integration: {
+      connection: {
+        active: async () => ({ type: "credential", id: "conn-1" }),
+        resolve: async () => ({ type: "key", key: KEY }),
+      },
+      transform: async (callback) => {
+        callback({
+          update: () => {},
+          method: { update: () => {} },
+        })
+      },
+    },
+    provider: {
+      transform: async (callback) => {
+        providerCallback = callback
+        callback(editor)
+      },
+      reload: async () => {
+        reloads++
+        providerCallback?.(editor)
+      },
+    },
+    aisdk: { hook: async () => {} },
   })
-  assertReasoning(published.models[MODEL])
+  const start = Date.now()
+  while (reloads === 0 && Date.now() - start < 1000) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  assert.ok(reloads > 0, "2.x setup did not refresh the models")
+  assert.ok(published.models.some((m) => m.id === MODEL))
+  const publishedModel = published.models.find((m) => m.id === MODEL)
+  assert.equal(publishedModel.capabilities.input.includes("image"), false)
+  assert.deepEqual(publishedModel.variants.map((v) => v.id), EFFORTS)
   assert.equal(calls.find(call => call.url === PRIVATE).init.headers.Authorization, `Bearer ${KEY}`)
 })
 
@@ -407,3 +439,76 @@ test("concurrent account listings keep credentials and efforts isolated", async 
   assert.deepEqual(Object.keys(first[MODEL].variants), ["low"])
   assert.deepEqual(Object.keys(second[MODEL].variants), ["high"])
 })
+
+test("non-numeric catalog prices fall back to zero instead of NaN", async (t) => {
+  const catalog = {
+    models: [{
+      code: "bad-price",
+      name: "Bad price",
+      kind: "chat",
+      offpeak_input_price_micros_per_mtok: "oops",
+      offpeak_output_price_micros_per_mtok: "nope",
+      offpeak_cached_input_price_micros_per_mtok: "x",
+      offpeak_cache_write_price_micros_per_mtok: "y",
+    }],
+  }
+  stubCatalogs(t, new Error("offline"), catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({})
+  const model = models["bad-price"]
+  assert.deepEqual(model.cost, { input: 0, output: 0, cache: { read: 0 } })
+  assert.ok(!Object.hasOwn(model.cost.cache, "write"))
+})
+
+test("catalog vision survives account descriptor capabilities that omit it", async (t) => {
+  const catalog = {
+    models: [{
+      code: MODEL,
+      name: "Vision model",
+      kind: "chat",
+      capabilities: { vision: true, reasoning: true },
+      context_window: 1_000_000,
+    }],
+  }
+  stubCatalogs(t, { data: [{ id: MODEL, capabilities: { reasoning: false } }] }, catalog)
+  const plugin = await OpenKodoAuthPlugin()
+  const models = await plugin.provider.models({}, { auth: { key: KEY } })
+  assert.equal(models[MODEL].attachment, true)
+  assert.equal(models[MODEL].capabilities.reasoning, false)
+  assert.deepEqual(models[MODEL].modalities.input, ["text", "image"])
+})
+
+test("every catalog fetch carries an abort signal, even with no caller signal", async (t) => {
+  const calls = stubCatalogs(t)
+  const plugin = await OpenKodoAuthPlugin()
+  await plugin.provider.models({}, { auth: { key: KEY } })
+  assert.ok(calls.every(call => call.init.signal instanceof AbortSignal))
+})
+
+test("caller cancellation still propagates without AbortSignal.any", async (t) => {
+  const catalog = { models: [{ code: "one", kind: "chat" }, { code: "two", kind: "chat" }] }
+  const controller = new AbortController()
+  const originalFetch = globalThis.fetch
+  const any = AbortSignal.any
+  t.after(() => {
+    globalThis.fetch = originalFetch
+    Object.defineProperty(AbortSignal, "any", { value: any, configurable: true, writable: true })
+  })
+  Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true })
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith(`${BASE}/models/`)) {
+      return await new Promise((_, reject) => {
+        if (init.signal.aborted) return reject(init.signal.reason)
+        init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true })
+        controller.abort()
+      })
+    }
+    return { ok: true, status: 200, json: async () => structuredClone(catalog) }
+  }
+  const plugin = await OpenKodoAuthPlugin()
+  await assert.rejects(
+    plugin.provider.models({}, { auth: { key: KEY }, signal: controller.signal }),
+    (error) => error?.name === "AbortError",
+  )
+})
+
